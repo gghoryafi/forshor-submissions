@@ -163,14 +163,16 @@ def band1 : ShorLoweringSetup where
 abbrev band2K : ℕ := 2
 
 def band2Pts : List Point :=
-  [Point.int 0, Point.frac 0, Point.int 1725436586697640946858688965569256363112777243042596638790631055949824]
+  [Point.int 0, Point.frac 0, Point.int 1]
 
 def band2Ops : Prog band2K :=
-  [ valid_ops.phaseProduct 0
-  , valid_ops.phaseProduct 1
-  , valid_ops.addScaled 0 1 false 230
+  [ valid_ops.shiftL 1 230
   , valid_ops.phaseProduct 0
-  , valid_ops.addScaled 0 1 true 230
+  , valid_ops.shiftR 1 230
+  , valid_ops.phaseProduct 1
+  , valid_ops.addScaled 0 1 false 0
+  , valid_ops.phaseProduct 0
+  , valid_ops.addScaled 0 1 true 0
   ]
 
 theorem band2Hpts : band2Pts.length = q band2K := rfl
@@ -254,14 +256,16 @@ def band3 : ShorLoweringSetup where
 abbrev band4K : ℕ := 2
 
 def band4Pts : List Point :=
-  [Point.int 0, Point.frac 0, Point.int 1725436586697640946858688965569256363112777243042596638790631055949824]
+  [Point.int 0, Point.frac 0, Point.int 1]
 
 def band4Ops : Prog band4K :=
-  [ valid_ops.phaseProduct 0
-  , valid_ops.phaseProduct 1
-  , valid_ops.addScaled 0 1 false 230
+  [ valid_ops.shiftL 1 230
   , valid_ops.phaseProduct 0
-  , valid_ops.addScaled 0 1 true 230
+  , valid_ops.shiftR 1 230
+  , valid_ops.phaseProduct 1
+  , valid_ops.addScaled 0 1 false 0
+  , valid_ops.phaseProduct 0
+  , valid_ops.addScaled 0 1 true 0
   ]
 
 theorem band4Hpts : band4Pts.length = q band4K := rfl
