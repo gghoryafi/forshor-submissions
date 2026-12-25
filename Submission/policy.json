@@ -27136,7 +27136,6 @@
         }
       ],
       "exact_widths": true,
-      "leaf_method": "signed",
       "mode": "PhaseProduct",
       "overflow": "grow",
       "scratch_negation": false,
