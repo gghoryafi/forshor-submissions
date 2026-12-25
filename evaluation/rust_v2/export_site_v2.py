@@ -193,6 +193,80 @@ _SECONDARY_BUDGET_REFUSALS: tuple[str, ...] = (
     "allowance_exceeds",
 )
 
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The board's delta rule, in one place for the intake (`intake_rust.verify_only`, whose bills are the sealed receipt) and
+# this exporter (every route: plain product, leaf, primitive, full run, compose). A board prices a submission at all four
+# delta presets, or at 1e-2 alone (results-v2 `parsePublishRequest`). A tighter preset the design does not fund (the
+# binary's error-budget refusals, or a composed run whose combined ceiling does not fit delta / 2) is not priced; if any
+# preset is unfunded the board publishes the submission at 1e-2 alone. 1e-2 is never skipped: a design 1e-2 does not
+# fund is refused there. The receipt the intake seals and the rows the exporter publishes therefore name the same set.
+# ---------------------------------------------------------------------------------------------------------------------
+class DeltaUnfunded(Exception):
+    """A pricing callback's answer: the design is not funded at this (tighter than 1e-2) delta preset."""
+
+
+def is_unfunded_refusal(exc: Any) -> bool:
+    """True for a binary refusal that says the error budget at the requested delta does not fund the design."""
+    msg = str(exc)
+    return any(tok in msg for tok in _SECONDARY_BUDGET_REFUSALS)
+
+
+def board_delta_set(funded: Any) -> tuple[str, ...]:
+    """The presets a board publishes, given the presets the design is funded at: all four, or 1e-2 alone."""
+    got = set(funded)
+    if "1e-2" not in got:
+        raise RuntimeError("the board's 1e-2 preset was not priced; a design 1e-2 does not fund is refused, never skipped")
+    unknown = got - set(DELTA_KEYS)
+    if unknown:
+        raise RuntimeError(f"not a delta preset of the board: {sorted(unknown)}")
+    return DELTA_KEYS if got == set(DELTA_KEYS) else ("1e-2",)
+
+
+def fan_out_deltas(candidates: Any, price: Callable[[str], Any]) -> list[tuple[str, Any]]:
+    """Price `candidates` (in order) with `price(delta)` and keep the board's delta set (`board_delta_set`).
+
+    `price` raises `DeltaUnfunded`, or the binary's own error-budget refusal (`is_unfunded_refusal`), for a tighter
+    preset the design does not fund; anything else it raises (including at 1e-2) propagates."""
+    priced: list[tuple[str, Any]] = []
+    for d in candidates:
+        try:
+            priced.append((d, price(d)))
+        except DeltaUnfunded:
+            if d == "1e-2":
+                raise RuntimeError("a pricing callback reported 1e-2 unfunded instead of refusing the design") from None
+        except RuntimeError as exc:
+            if d == "1e-2" or not is_unfunded_refusal(exc):
+                raise
+    keep = set(board_delta_set(d for d, _ in priced))
+    return [(d, r) for d, r in priced if d in keep]
+
+
+def submitted_for_board_delta(submitted: dict[str, Any], board: str, delta: str) -> dict[str, Any]:
+    """Scope `submitted` selectors to `(board, delta)` matching `export_site_v2.py` & `results-v2.ts`.
+
+    - On standalone boards (`pp`, `ptp`), forward `submitted_phase_leaf` and `submitted_primitive`
+      (`catalytic-b2` applies on both `pp` and `full`).
+    - On `full`, `submitted_full_run` (QFT/synthesis/kick overlays whose `max_error` targets `1e-2`)
+      only applies at `delta == "1e-2"`, while `submitted_readout`, `submitted_primitive`,
+      `submitted_aqft_driver`, `submitted_comparator`, `submitted_phase_leaf` apply across their
+      supported deltas.
+    """
+    if not submitted:
+        return {}
+    if board in ("pp", "ptp"):
+        out: dict[str, Any] = {}
+        if "submitted_phase_leaf" in submitted:
+            out["submitted_phase_leaf"] = submitted["submitted_phase_leaf"]
+        if "submitted_primitive" in submitted:
+            out["submitted_primitive"] = submitted["submitted_primitive"]
+        return out
+    if delta != "1e-2" and "submitted_full_run" in submitted:
+        return {k: v for k, v in submitted.items() if k != "submitted_full_run"}
+    return dict(submitted)
+
+
+
 # Catalytic phase-product step constants matching the v2 results contract.
 PHASE_STEPS: tuple[str, ...] = ("step1", "step2", "step4", "step5")
 PHASE_RULE = "phase-step-cma-v1"
@@ -4070,6 +4144,81 @@ def _build_pp_overlay_leaf_block(
 
 
 
+def _bill_t_value(bill: dict[str, Any]) -> Optional[float]:
+    """A ForShor-Rust bill's T as a float: `T`, else the exact `T_num / T_den`."""
+    t = bill.get("T")
+    if isinstance(t, (int, float)) and not isinstance(t, bool) and math.isfinite(float(t)):
+        return float(t)
+    if bill.get("T_num") is not None and bill.get("T_den") is not None:
+        return float(Fraction(int(bill["T_num"]), int(bill["T_den"])))
+    return None
+
+
+def _leaf_bill_attribution(bill: dict[str, Any]) -> dict[str, Any]:
+    """A leaf_overlay bill's attribution as one record: `rotations`, `base_T`, `per_rotation_epsilon`, `rate` and `sites`.
+
+    A plain run's bill carries a record already. An HRS-hybrid run's bill (`allocation.accounting = hybrid_partition`)
+    carries one row per slot instead (calls, per_call_base, per_call_rotations, rotations, rate, owner); the bill's own
+    `rotations` and `base_T` are those rows summed, and its T is base_T + rotations * rate + prep_T. The record built here
+    is that sum, held to the bill's totals, with one site per slot that keeps rotations: an `owner: leaf` slot is a leaf
+    site (`source: leaf`, as a plain run's bill marks them); the run's gradient and semiclassical feedback are not.
+    """
+    raw = bill.get("attribution")
+    if raw is None:
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, list) or not all(isinstance(r, dict) for r in raw):
+        raise RuntimeError(f"leaf_overlay bill attribution is neither a record nor per-slot rows: {type(raw).__name__}")
+    rots_total = 0
+    base_total = 0
+    sites: dict[str, dict[str, Any]] = {}
+    for row in raw:
+        calls = int(row.get("calls", 0))
+        row_rots = int(row.get("rotations", 0))
+        if "per_call_rotations" in row and calls * int(row["per_call_rotations"]) != row_rots:
+            raise RuntimeError(f"leaf_overlay bill slot {row.get('slot')!r}: {calls} calls x "
+                               f"{row['per_call_rotations']} rotations is not its {row_rots} rotations")
+        rots_total += row_rots
+        base_total += calls * int(row.get("per_call_base", 0))
+        if row_rots <= 0:
+            continue
+        slot = str(row.get("slot") or row.get("role") or "")
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,39}", slot):
+            raise RuntimeError(f"leaf_overlay bill slot name {slot!r} is not a site name")
+        rate = float(row["rate"]) if row.get("rate") is not None else float(bill.get("rate") or 0.0)
+        source = "leaf" if row.get("owner") == "leaf" else str(row.get("owner") or row.get("role") or "rest")
+        site = sites.get(slot)
+        if site is None:
+            sites[slot] = {"rotations": row_rots, "rate": rate, "source": source}
+        elif site["rate"] == rate and site["source"] == source:
+            site["rotations"] += row_rots
+        else:
+            raise RuntimeError(f"leaf_overlay bill slot {slot!r} appears twice at different rates or owners")
+    if bill.get("rotations") is not None and int(bill["rotations"]) != rots_total:
+        raise RuntimeError(f"leaf_overlay bill rotations {bill['rotations']} are not its slots' {rots_total}")
+    if bill.get("base_T") is not None and int(bill["base_T"]) != base_total:
+        raise RuntimeError(f"leaf_overlay bill base_T {bill['base_T']} is not its slots' {base_total}")
+    out: dict[str, Any] = {"rotations": rots_total, "base_T": base_total, "sites": sites}
+    eps = bill.get("eps") if bill.get("eps") is not None else bill.get("RS_model_epsilon")
+    if eps is not None:
+        out["per_rotation_epsilon"] = float(eps)
+    if bill.get("rate") is not None:
+        out["rate"] = float(bill["rate"])
+    return out
+
+
+# Leaf forms whose price already carries the declared synthesis method (see the full-run overlays in `export_publish_request`).
+LEAF_FORMS_CARRYING_SYNTHESIS = frozenset({"rotations", "cma"})
+
+
+def _separate_synthesis_price(submitted: dict[str, Any]) -> bool:
+    """Whether the full run publishes the declared synthesis method as its own price: not when a rotations or CMA leaf
+    already prices that method on the rotations it covers."""
+    leaf = submitted.get("submitted_phase_leaf")
+    return not (isinstance(leaf, dict) and leaf.get("form") in LEAF_FORMS_CARRYING_SYNTHESIS)
+
+
 def _build_leaf_block(
     leaf_decl: dict[str, Any],
     board: str,
@@ -4395,7 +4544,7 @@ def _build_leaf_block(
 
     if form == "rotations":
         method = leaf_decl["method"]
-        attr = leaf_bill.get("attribution") or {}
+        attr = _leaf_bill_attribution(leaf_bill)
         if shave_ctx is not None:
             # Ancilla-free shave rotation leaf.
             af_eps = float(shave_ctx["eps"])
@@ -4426,7 +4575,20 @@ def _build_leaf_block(
                     "lawA": a_law,
                     "lawB": b_law,
                 }
-            sh_ranked_t = af_base_t + af_products * (m_rate - af_rate)
+            # The ranked T is ForShor-Rust's own leaf_overlay bill, never this exporter's float law. The rotations the
+            # leaf replaces are the bill's leaf sites (on a coherent full run the exponent IQFT stays Ross-Selinger, so it
+            # is not one of them); the law over those rotations must reproduce the bill, as a cross-check.
+            bill_sites = attr.get("sites") if isinstance(attr.get("sites"), dict) else {}
+            leaf_site_rots = sum(int(v.get("rotations", 0)) for v in bill_sites.values()
+                                 if isinstance(v, dict) and v.get("source") == "leaf")
+            if leaf_site_rots > 0:
+                af_products = leaf_site_rots
+            bill_t = _bill_t_value(leaf_bill)
+            law_t = af_base_t + af_products * (m_rate - af_rate)
+            if bill_t is None or not math.isclose(law_t, bill_t, rel_tol=1e-9):
+                raise RuntimeError(f"ancilla-free {method} leaf on {board} at {delta}: the synthesis law over {af_products} "
+                                   f"rotations gives T {law_t!r}, ForShor-Rust's bill {bill_t!r}")
+            sh_ranked_t = bill_t
             sh_q = af_base_q + af_extra
             params_sh: dict[str, Any] = {
                 "baseT": af_base_t,
@@ -4525,7 +4687,7 @@ def _build_leaf_block(
             "qubits": qubits,
         }
         if board == "full":
-            block["sites"] = {"leaf": {"rotations": int((leaf_bill.get("attribution") or {}).get("rotations", 0))}}
+            block["sites"] = {"leaf": {"rotations": int(_leaf_bill_attribution(leaf_bill).get("rotations", 0))}}
         return block
 
     raise ValueError(f"unsupported leaf form for site v2 export: {form!r}")
@@ -6493,7 +6655,8 @@ def _build_product_panel_core(
             if exact_widths
             else "scan operand widths verified by ForShor-Rust"
         ),
-        "widths": "exact" if exact_widths else "scan",
+        # The results contract's `widths` enum is "exact" | "scanned" (`policyPanelSchema`).
+        "widths": "exact" if exact_widths else "scanned",
         "window": [int(leaf_lvl["width"]), n],
         "agree": agree,
         "engine2T": engine2_t,
@@ -6559,6 +6722,12 @@ def _build_product_panel_core(
             if "probe_qubits" in kf:
                 kf_out["probeQubits"] = int(kf["probe_qubits"])
             panel["kickForm"] = kf_out
+    if not exact_widths:
+        # Scanned widths are published with the ForShor-Rust request's declaration (`checkPanel`: scanned widths need
+        # composeSpec.exactWidths = false), beside `widths: "scanned"`.
+        spec = panel.get("composeSpec") if isinstance(panel.get("composeSpec"), dict) else {"schema": COMPOSE_SPEC_SCHEMA}
+        spec["exactWidths"] = False
+        panel["composeSpec"] = spec
     return panel, panel_eps
 
 
@@ -7430,7 +7599,8 @@ _SITE_MULTIPLIERS = ("reference", "quotient_stream", "split_step_compare")
 # topology by its verified lowering (`epoch_rust.quotient_stream_priced`), the exporter neither routes one to the binary nor
 # writes a composeSpec that names it.
 QUOTIENT_STREAM_REFUSAL = (
-    'quotient_stream_unavailable: the quotient_stream multiplier topology and its quotient-* profiles are not offered on any board; '
+    'quotient_stream_unavailable: the quotient_stream multiplier topology and its quotient-* profiles are not offered by the ForShor-Rust '
+    'release this check runs, which does not price them by their verified lowering (v1.0.2 and later do); '
     'use the reference multiplier (omit "multiplier" or set it to "reference")'
 )
 
@@ -7858,8 +8028,13 @@ def export_publish_request(
     mode: Optional[str] = None,
     forshor_rust_commit: Optional[str] = None,
     rust_release: Optional[dict[str, str]] = None,
+    sealed_deltas: Optional[dict[str, list[str]]] = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Run `forshor --clean --envelope-v2` and produce `(publish_request_v2, signed_sidecar)`.
+
+    `sealed_deltas` ({board: [delta, ...]}) are the presets a sealed verification priced (its `bills`, cold re-verified by
+    the caller): the request prices no other preset. Every route then applies the board's delta rule (`fan_out_deltas`):
+    all four presets, or 1e-2 alone when a tighter one is unfunded.
 
     `rust_release` ({"commit", "edition"}) names the ForShor-Rust release that priced the request when it is a
     compatible release of the epoch's model (`epoch_rust.accepted_releases`); the model, and so the epoch, are unchanged
@@ -7982,15 +8157,12 @@ def export_publish_request(
 
         for b in boards:
             cand_deltas = _deltas_for_rust_v1(submission_doc, b, raw_submitted)
-            actual_deltas: list[str] = []
-            for delta in cand_deltas:
+            if sealed_deltas is not None:
+                cand_deltas = tuple(d for d in cand_deltas if d in set(sealed_deltas.get(b, ())))
+
+            def _price_compose(delta: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
                 cli_req = _build_compose_cli_request(submission_doc, delta)
-                try:
-                    env, res = call_cli(binary, cli_req, catalog_path)
-                except RuntimeError as exc:
-                    if delta != "1e-2" and any(tok in str(exc) for tok in _SECONDARY_BUDGET_REFUSALS):
-                        continue
-                    raise
+                env, res = call_cli(binary, cli_req, catalog_path)
                 # The error budget (owner ruling 2026-12-24): ForShor-Rust's combined ceiling stays strictly below delta / 2. A
                 # fanned-out delta it does not fit is not published; the declared delta is refused.
                 ceiling = compose_error_ceiling_ppb(res)
@@ -8003,8 +8175,13 @@ def export_publish_request(
                     ceiling = compose_error_ceiling_ppb(res)
                 if ceiling is None or ceiling >= cap:
                     if delta != submission_doc.get("delta", "1e-2"):
-                        continue
+                        raise DeltaUnfunded(delta)
                     raise ValueError(compose_budget_sentence(ceiling, delta))
+                return cli_req, env, res
+
+            # The board's delta rule (`fan_out_deltas`, shared with the intake): all four presets, or 1e-2 alone.
+            actual_deltas: list[str] = []
+            for delta, (cli_req, env, res) in fan_out_deltas(cand_deltas, _price_compose):
                 if first_env is None:
                     first_env = env
                 if live_ir_sha is None:
@@ -8014,12 +8191,6 @@ def export_publish_request(
                 sidecar_entries.append(_sidecar_entry(b, delta, "compose_evaluation", env, res))
                 compose_runs.append((b, delta, cli_req, env, res))
                 actual_deltas.append(delta)
-            if set(actual_deltas) != set(DELTA_KEYS) and "1e-2" in actual_deltas:
-                # A board prices all four deltas or only 1e-2 (results-v2 `parsePublishRequest`): when a fanned-out delta
-                # does not fit the budget, the design publishes at 1e-2 alone, as the leaf route does.
-                actual_deltas = ["1e-2"]
-                sidecar_entries = [e for e in sidecar_entries if not (e.get("board") == b and e.get("delta") != "1e-2")]
-                compose_runs = [r for r in compose_runs if not (r[0] == b and r[1] != "1e-2")]
             deltas_by_board[b] = actual_deltas
 
         assert first_env is not None
@@ -8451,22 +8622,26 @@ def export_publish_request(
             if is_v21
             else deltas_for_board(b, is_shave=is_shave, is_hybrid=is_hybrid, has_leaf=has_leaf)
         )
-        if is_v21 and has_leaf and (submitted.get("submitted_phase_leaf") or {}).get("form") in PP_ONLY_LEAF_FORMS:
-            # The overlay leaf reserves its own rounding error from the pool (ForShor-Rust prices it). A board prices all
-            # four deltas or only 1e-2 (results-v2 `parsePublishRequest`), so when a tighter pool is exhausted the entry
-            # publishes at 1e-2 alone; 1e-2 is never skipped.
-            def _leaf_funded(d: str, _b: str = b) -> bool:
-                try:
-                    call_cli(binary, {"board": _b, "request": request, "delta": d,
-                                      "submitted": {"submitted_phase_leaf": submitted["submitted_phase_leaf"]}}, catalog_path)
-                except RuntimeError as exc:
-                    if any(tok in str(exc) for tok in _SECONDARY_BUDGET_REFUSALS):
-                        return False
-                    raise
-                return True
-
-            if not all(d == "1e-2" or _leaf_funded(d) for d in b_deltas):
-                b_deltas = ("1e-2",)
+        if sealed_deltas is not None:
+            b_deltas = tuple(d for d in b_deltas if d in set(sealed_deltas.get(b, ())))
+        # The board's delta rule (`board_delta_set`, shared with the intake): every route prices a tighter preset the design
+        # does not fund as unfunded (the binary's error-budget refusal on any of the delta's requests), and the board then
+        # publishes the submission at all four presets or at 1e-2 alone. 1e-2 is never skipped.
+        if is_v21 and sealed_deltas is None and len(b_deltas) > 1:
+            # No sealed set (a direct export): probe the submission's own request at each tighter preset, as the intake
+            # prices it; an error-budget refusal there means the preset is unfunded.
+            def _probe(d: str, _b: str = b) -> None:
+                if d == "1e-2":
+                    return None
+                probe_req: dict[str, Any] = {"board": _b, "request": request,
+                                             "submitted": submitted_for_board_delta(submitted, _b, d), "delta": d}
+                if _b == "full":
+                    probe_req["experiment"] = True
+                call_cli(binary, probe_req, catalog_path)
+                return None
+            b_deltas = tuple(d for d, _ in fan_out_deltas(b_deltas, _probe))
+        elif is_v21:
+            b_deltas = board_delta_set(b_deltas)
         deltas_by_board[b] = list(b_deltas)
 
         for delta in b_deltas:
@@ -8532,7 +8707,7 @@ def export_publish_request(
                     l_env, l_res = call_cli(binary, leaf_req, catalog_path)
                     sidecar_entries.append(_sidecar_entry(b, delta, "leaf_overlay", l_env, l_res))
                     if is_shave and lf_decl["form"] == "signed_product":
-                        shave_signed_shapes = (l_res["bill"].get("attribution") or {}).get("shapes") or {}
+                        shave_signed_shapes = _leaf_bill_attribution(l_res["bill"]).get("shapes") or {}
                         w_max = max(int(k) for k in shave_signed_shapes)
                         row_q = 2 * 2048 + (2 * w_max + 1)
                     elif is_shave and lf_decl["form"] == "rotations":
@@ -8993,7 +9168,11 @@ def export_publish_request(
                     row_t = float(kick_blk["rankedT"])
                     row_q = int(kick_blk["qubits"])
 
-                if has_synth:
+                # A rotations or CMA leaf prices the declared synthesis method on the rotations it covers itself (its bill is the run's
+                # with that method), so the design's separate synthesis price would state the same rotations twice; the results
+                # contract takes the leaf alone. A signed-product leaf and the ForShor-Rust leaf forms leave the run's rotations as
+                # they are, so the synthesis price stays beside them.
+                if has_synth and _separate_synthesis_price(submitted):
                     syn_sub = (
                         {k: v for k, v in submitted.items() if k != "submitted_phase_leaf"}
                         if has_leaf and submitted["submitted_phase_leaf"].get("form") == "signed_product"

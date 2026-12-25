@@ -97,14 +97,15 @@ A2Z_REFUSAL = (
 ADAPTIVE_B3_LEAF_REFUSAL = (
     'adaptive_b3_not_a_leaf: adaptive_b3 is not a leaf; ForShor-Rust offers adaptive-b3 only as a primitive selector (backend "adaptive-b3"), '
     "and the PhaseProduct and PhaseTripleProduct boards do not price it; remove the adaptive_b3 leaf and choose a leaf the board offers: "
-    "rotations or uniform on any board, signed_product or cma off the PhaseTripleProduct board, hwp or load_free_leaf_p in an order-finding design"
+    "rotations, uniform, hwp or load_free_leaf_p on any board, signed_product or cma off the PhaseTripleProduct board"
 )
 # The quotient_stream multiplier topology (`"quotient_stream"`, `"quotientStream"`, a `{"topology": "quotient_stream"}` object
 # and every `quotient-*` profile, which all route to ForShor-Rust's quotient-stream assembly) is offered only while CI runs
 # a release that prices it by the verified lowering (`epoch_rust.quotient_stream_priced`, ForShor-Rust v1.0.2 on); under any
 # other release it is refused by name before any work, with this sentence (the site contract prints the same one).
 QUOTIENT_STREAM_REFUSAL = (
-    'quotient_stream_unavailable: the quotient_stream multiplier topology and its quotient-* profiles are not offered on any board; '
+    'quotient_stream_unavailable: the quotient_stream multiplier topology and its quotient-* profiles are not offered by the ForShor-Rust '
+    'release this check runs, which does not price them by their verified lowering (v1.0.2 and later do); '
     'use the reference multiplier (omit "multiplier" or set it to "reference")'
 )
 # The split_step_compare multiplier topology (`"split_step_compare"`, `"splitCompare"`, a `{"topology": "split_step_compare"}`
@@ -364,6 +365,10 @@ _MLOWGATE_MAX_SAFE_INT = (1 << 63) - 1
 _MLOWGATE_MAX_DEPTH = 256
 
 
+class Superseded(RuntimeError):
+    """The pull request moved on to a newer commit while this result was being published: not published, and not a verdict."""
+
+
 class StrictSubmissionError(ValueError):
     """Fail-closed error on malformed, non-strict, or oversized submission JSON."""
 
@@ -410,6 +415,25 @@ def _check_delta_str(val: Any, field: str) -> str:
                 return val
     raise StrictSubmissionError(
         f"{field}: unsupported delta {val!r}; use one of {', '.join(DELTA_PRESETS)}, '<units>e-<scale>' (scale <= 60), or a rational 'p/q' (len <= 80)"
+    )
+
+
+DELTA_NOT_PRESET_CODE = "delta_not_preset"
+
+
+def _check_declared_delta(val: Any, field: str) -> str:
+    """A submission's declared `delta`: one of the boards' presets (the boards show exactly these). An exact spelling of a
+    preset's value ("1/100", "10e-3") is that preset; any other value is refused, never accepted and silently ignored."""
+    val = _check_delta_str(val, field)
+    if val in DELTA_PRESETS:
+        return val
+    exact = _delta_to_fraction(val)
+    for preset in DELTA_PRESETS:
+        if _delta_to_fraction(preset) == exact:
+            return preset
+    raise StrictSubmissionError(
+        f"{DELTA_NOT_PRESET_CODE}: {field} {val!r} is not one of the boards' error budgets; declare one of "
+        f"{', '.join(DELTA_PRESETS)} (or omit it for 1e-2). Every design is priced and published at those presets only"
     )
 
 
@@ -1700,7 +1724,7 @@ def _validate_compose_submission(doc: Dict[str, Any], *, allow_experiment: bool)
             raise StrictSubmissionError("title must be a non-empty string of at most 120 characters")
         out["title"] = doc["title"]
     if "delta" in doc:
-        out["delta"] = _check_delta_str(doc["delta"], "delta")
+        out["delta"] = _check_declared_delta(doc["delta"], "delta")
     if "legacyCompat" in doc:
         lc = doc["legacyCompat"]
         if not isinstance(lc, dict) or set(lc.keys()) - ALLOWED_LEGACY_COMPAT_KEYS:
@@ -1976,7 +2000,7 @@ def validate_submission_doc(doc: Any, *, allow_experiment: bool = True) -> Dict[
             raise StrictSubmissionError("title must be a non-empty string of at most 120 characters")
 
     if "delta" in doc:
-        norm_delta: Optional[str] = _check_delta_str(doc["delta"], "delta")
+        norm_delta: Optional[str] = _check_declared_delta(doc["delta"], "delta")
     else:
         norm_delta = None
 
@@ -2178,28 +2202,8 @@ def _normalize_submitted_selectors(submitted: Dict[str, Any], mode: str) -> Dict
 
 
 def _submitted_for_board_delta(submitted: Dict[str, Any], board: str, delta: str) -> Dict[str, Any]:
-    """Scope `submitted` selectors to `(board, delta)` matching `export_site_v2.py` & `results-v2.ts`.
-
-    - On standalone boards (`pp`, `ptp`), forward `submitted_phase_leaf` and `submitted_primitive`
-      (`catalytic-b2` applies on both `pp` and `full`).
-    - On `full`, `submitted_full_run` (QFT/synthesis/kick overlays whose `max_error` targets `1e-2`)
-      only applies at `delta == "1e-2"`, while `submitted_readout`, `submitted_primitive`,
-      `submitted_aqft_driver`, `submitted_comparator`, `submitted_phase_leaf` apply across their
-      supported deltas.
-    """
-    if not submitted:
-        return {}
-    if board in ("pp", "ptp"):
-        out: Dict[str, Any] = {}
-        if "submitted_phase_leaf" in submitted:
-            out["submitted_phase_leaf"] = submitted["submitted_phase_leaf"]
-        if "submitted_primitive" in submitted:
-            out["submitted_primitive"] = submitted["submitted_primitive"]
-        return out
-    if delta != "1e-2" and "submitted_full_run" in submitted:
-        return {k: v for k, v in submitted.items() if k != "submitted_full_run"}
-    return dict(submitted)
-
+    """`export_site_v2.submitted_for_board_delta`: one scoping of `submitted` to `(board, delta)` for the intake and the exporter."""
+    return export_site_v2.submitted_for_board_delta(submitted, board, delta)
 
 def _has_extended_hrs_cuts(submitted: Dict[str, Any]) -> bool:
     cuts = submitted.get("submitted_hybrid_approx_ct")
@@ -2764,6 +2768,31 @@ def require_publishable_record(v: Dict[str, Any]) -> None:
         raise StrictSubmissionError(A2Z_REFUSAL)
 
 
+def require_request_matches_bills(pub_req: Dict[str, Any], bills: Dict[str, Any]) -> None:
+    """The published request is the sealed verification, row for row (RuntimeError, a pipeline fault, otherwise).
+
+    The rows are exactly the board's delta set of the sealed bills (`export_site_v2.board_delta_set`: all four presets or 1e-2
+    alone), and every row's Q and T are its bill's (T to 1e-9 relative): no route publishes a price the cold re-verified
+    binary bill does not carry."""
+    by_board: Dict[str, List[str]] = {}
+    for key in bills:
+        b, d = key.split("/", 1)
+        by_board.setdefault(b, []).append(d)
+    want = {f"{b}/{d}" for b, ds in by_board.items() for d in export_site_v2.board_delta_set(ds)}
+    priced = pub_req.get("priced") or []
+    got = {f"{p['board']}/{p['delta']}" for p in priced}
+    if got != want or len(got) != len(priced):
+        raise RuntimeError(f"the publish request prices {sorted(got)}, the sealed verification's board delta set is {sorted(want)}")
+    for p in priced:
+        key = f"{p['board']}/{p['delta']}"
+        bill, row = bills[key], p["row"]
+        if row.get("qubits") != bill.get("Q"):
+            raise RuntimeError(f"the published {key} row has Q {row.get('qubits')}, its sealed bill {bill.get('Q')}")
+        if not (_is_positive_number(row.get("T")) and _is_positive_number(bill.get("T"))
+                and math.isclose(float(row["T"]), float(bill["T"]), rel_tol=1e-9)):
+            raise RuntimeError(f"the published {key} row has T {row.get('T')}, its sealed bill {bill.get('T')}")
+
+
 # ---------------------------------------------------------------- verify-only
 def verify_only(
     *,
@@ -2871,17 +2900,6 @@ def verify_only(
     first_env: Optional[Dict[str, Any]] = None
     circuit_ir_doc: Optional[Dict[str, Any]] = None
 
-    _SECONDARY_BUDGET_REFUSALS = (
-        "oversubscribed_pool",
-        "error_limit",
-        "unfunded_rotations",
-        "pool_exhausted",
-        "budget_exceeded",
-        "error_budget",
-        "truncation_exceeds",
-        "allowance_exceeds",
-    )
-
     for b in boards:
         if _is_compose_route(canonical_sub, b):
             # A catalytic cutoff that keeps no leaf on any step is refused before the design is priced.
@@ -2890,15 +2908,9 @@ def verify_only(
                 raise StrictSubmissionError(CATALYTIC_CUTOFF_REFUSAL)
             break
     for b in boards:
-        for delta in _deltas_for_intake_board(canonical_sub, b):
+        def _price(delta: str, b: str = b) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
             cli_req = _build_cli_request(canonical_sub, b, delta, is_shave=is_shave)
-            try:
-                env, res = call_cli(binary, cli_req, catalog_path)
-            except RuntimeError as exc:
-                msg = str(exc)
-                if delta != "1e-2" and any(tok in msg for tok in _SECONDARY_BUDGET_REFUSALS):
-                    continue
-                raise
+            env, res = call_cli(binary, cli_req, catalog_path)
             _refuse_a2z_result(res)
             if _is_compose_route(canonical_sub, b):
                 # ForShor-Rust's combined ceiling (pool + reservations + driver omission + preparation + IQFT) must stay
@@ -2909,7 +2921,7 @@ def verify_only(
                 cap = _delta_to_pool_ppb(delta)
                 if ceiling is None or ceiling >= cap:
                     if delta != canonical_sub.get("delta", "1e-2"):
-                        continue
+                        raise export_site_v2.DeltaUnfunded(delta)
                     raise _compose_budget_refusal(delta, ceiling_ppb=ceiling)
                 if is_shave:
                     # The ancilla-free census the publisher prints (`composeSpec.ancillaFree`): every product site on the
@@ -2918,12 +2930,6 @@ def verify_only(
                         export_site_v2.compose_af_census(res, None)
                     except ValueError as exc:
                         raise StrictSubmissionError(str(exc)) from None
-            if first_env is None:
-                first_env = env
-            if circuit_ir_doc is None and isinstance(res.get("circuit_ir"), dict):
-                circuit_ir_doc = res["circuit_ir"]
-            elif circuit_ir_doc is None and isinstance(env.get("circuit_ir"), dict):
-                circuit_ir_doc = env["circuit_ir"]
             metrics = _extract_bill_metrics(res)
             bill_rec: Dict[str, Any] = {
                 "Q": metrics["Q"],
@@ -2939,6 +2945,17 @@ def verify_only(
             if metrics["Q_disjoint"] is not None:
                 bill_rec["Q_disjoint"] = metrics["Q_disjoint"]
             _require_priced_bill(bill_rec, f"for board {cli_req['board']} at delta {delta}")
+            return cli_req, env, res, bill_rec
+
+        # The board's delta rule (`export_site_v2.fan_out_deltas`, shared with the exporter): all four presets, or 1e-2
+        # alone when a tighter one is unfunded, so the sealed bills are exactly the rows the exporter publishes.
+        for delta, (_cli, env, res, bill_rec) in export_site_v2.fan_out_deltas(_deltas_for_intake_board(canonical_sub, b), _price):
+            if first_env is None:
+                first_env = env
+            if circuit_ir_doc is None and isinstance(res.get("circuit_ir"), dict):
+                circuit_ir_doc = res["circuit_ir"]
+            elif circuit_ir_doc is None and isinstance(env.get("circuit_ir"), dict):
+                circuit_ir_doc = env["circuit_ir"]
             bills[f"{b}/{delta}"] = bill_rec
 
     assert first_env is not None
@@ -3034,6 +3051,89 @@ def verify_only(
 
 
 # ---------------------------------------------------------------- publish-from
+def reverify_record(v: Dict[str, Any], *, binary: Path, login: str, catalog_path: Optional[Path] = None,
+                    pin_path: Optional[Path] = None, seal_key_file: Optional[Path] = None,
+                    ir_compiler_path: Optional[Path] = None, runner: Optional[export_site_v2.CliRunner] = None) -> Dict[str, Any]:
+    """Verify the exact source a record carries again, with `verify_only` under this checkout's rules and `binary`, and
+    return that new verification (its `ciVerification` and `createdAt` carried over from `v`). `v` needs only the source:
+    `sourceFormat`, `sourceText` (bound by `sourceSha256`) and, if the submission has one, `summarySource`. A refusal
+    under this checkout's rules is raised as `verify_only` raises it: a verdict."""
+    import tempfile
+
+    source = v.get("sourceText")
+    if not isinstance(source, str) or hashlib.sha256(source.encode("utf-8")).hexdigest() != v.get("sourceSha256"):
+        raise ValueError("cannot verify again: the record does not carry its exact source")
+    legacy = v.get("sourceFormat") == "Policy.lean"
+    if not legacy and v.get("sourceFormat") != "policy.json":
+        raise ValueError(f"unsupported sourceFormat {v.get('sourceFormat')!r}")
+    with tempfile.TemporaryDirectory(prefix="rust-reverify-") as tmp:
+        work = Path(tmp)
+        src = work / ("Policy.lean" if legacy else "policy.json")
+        src.write_bytes(source.encode("utf-8"))
+        summary_path = None
+        if isinstance(v.get("summarySource"), str):
+            summary_path = work / "summary.tex"
+            summary_path.write_bytes(v["summarySource"].encode("utf-8"))
+        verify_only(source_path=src, binary=binary, login=login, verification_out=work / "verification.json",
+                    result_out=work / "result.json", legacy_compat=legacy, summary_path=summary_path, catalog_path=catalog_path,
+                    pin_path=pin_path, seal_key_file=seal_key_file, ir_compiler_path=ir_compiler_path, runner=runner,
+                    created_at=v.get("createdAt") if isinstance(v.get("createdAt"), str) else None)
+        fresh = json.loads((work / "verification.json").read_text(encoding="utf-8"))
+    if fresh.get("sourceSha256") != v.get("sourceSha256"):
+        raise ValueError("verifying again changed the source digest")
+    if "ciVerification" in v:
+        fresh["ciVerification"] = v["ciVerification"]
+    return fresh
+
+
+def cold_reprice_mismatch(sub: Dict[str, Any], bills: Dict[str, Any], *, binary: Path, catalog_path: Optional[Path],
+                          call_cli: Any) -> Optional[str]:
+    """Re-price every recorded `board/delta` bill of `sub` with `binary`: None when each comes back identical (Q, T and the
+    exact rational T and disjoint Q where recorded), else the first difference."""
+    if sub["board"] == "compose":
+        is_shave = any(isinstance(m, dict) and m.get("overflow") == "shave" for m in (sub.get("modules") or {}).values())
+    else:
+        is_shave = sub["request"].get("overflow") == "shave"
+    for bd_key, recorded_bill in bills.items():
+        b_name, delta = bd_key.split("/", 1)
+        cli_req = _build_cli_request(sub, b_name, delta, is_shave=is_shave)
+        cold_env, cold_res = call_cli(binary, cli_req, catalog_path)
+        if _is_compose_route(sub, b_name):
+            _, _, cold_res, _ = _fit_derived_pool(sub, delta, cli_req, cold_env, cold_res, binary, catalog_path, call_cli)
+        cold_bill = _extract_bill_metrics(cold_res)
+        for k in ("Q", "T"):
+            if cold_bill.get(k) != recorded_bill.get(k):
+                return f"cold re-verify {k} mismatch on {bd_key}: cold={cold_bill.get(k)} != recorded={recorded_bill.get(k)}"
+        for rat_k in ("T_num", "T_den", "Q_disjoint"):
+            if recorded_bill.get(rat_k) is not None and cold_bill.get(rat_k) != recorded_bill.get(rat_k):
+                return f"cold re-verify {rat_k} mismatch on {bd_key}"
+    return None
+
+
+def archived_bills_reprice(archive: Path, row_id: str, *, binary: Path, catalog_path: Optional[Path], call_cli: Any) -> bool:
+    """Parity witness for one published row (`epoch_rust.require_parity_covers`): True when the row's archived ForShor-Rust
+    verification re-prices identically, bill for bill, with `binary`. False when it does not, or when the archive holds no
+    native ForShor-Rust record for it (nothing to compare)."""
+    if not _HEX40_RE.fullmatch(str(row_id)):
+        return False
+    base = Path(archive) / archive_policy.DIR / row_id
+    try:
+        rec = json.loads((base / "verification.json").read_text(encoding="utf-8"))
+        if not isinstance(rec, dict) or rec.get("schema") != VERIFICATION_SCHEMA or not rec.get("bills"):
+            return False
+        legacy = rec.get("sourceFormat") == "Policy.lean"
+        source = (base / ("Policy.lean" if legacy else "Submission.policy.json")).read_text(encoding="utf-8")
+        if hashlib.sha256(source.encode("utf-8")).hexdigest() != rec.get("sourceSha256"):
+            return False
+        sub = (validate_submission_doc(legacy_lean_bridge.translate_lean_source(source)) if legacy
+               else parse_strict_submission_json(source.encode("utf-8")))
+        if epoch_rust.sha256_canonical(sub) != rec.get("canonicalSubmissionSha256"):
+            return False
+        return cold_reprice_mismatch(sub, rec["bills"], binary=binary, catalog_path=catalog_path, call_cli=call_cli) is None
+    except Exception:  # noqa: BLE001 -- any failure means "not shown identical", which the gate treats as uncovered
+        return False
+
+
 def publish_from(
     *,
     verification_path: Path,
@@ -3059,8 +3159,20 @@ def publish_from(
     local_archive_only: bool = False,
     archive_token: Optional[str] = None,
     submitted_at: Optional[str] = None,
+    reverify: bool = False,
+    parity_archive: Optional[Path] = None,
+    head_current: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
-    """Cold re-verify `forshor.rust-policy-verification/v1`, archive append-only, and publish via `publish_v2_with_recovery`."""
+    """Cold re-verify `forshor.rust-policy-verification/v1`, archive append-only, and publish via `publish_v2_with_recovery`.
+
+    `reverify` (the trusted workflow sets it when the verification did not run under main's own verification identity,
+    publication.js `archive`): the record's exact source is verified again here, by `verify_only` under this checkout's
+    rules and binary, and that verification is the one archived and published. The record then only has to carry the
+    exact source (bound to the pull request's head by the workflow). The same happens, without the flag, when a record
+    from another release does not re-price identically under this binary (an epoch change that moves a price).
+
+    The published rows name the release of THIS binary (`epoch_rust.release_of_binary`): the one that re-priced every
+    recorded bill identically and priced the publish request, whatever release the record itself names."""
     if not _HEX40_RE.fullmatch(head_sha):
         raise ValueError(f"head_sha must be 40 lowercase hex chars, got {head_sha!r}")
 
@@ -3089,6 +3201,13 @@ def publish_from(
             raise ValueError("verification summarySha256/summaryBytes mismatch")
 
     key_bytes = _read_seal_key(seal_key_file)
+    call_cli = runner or export_site_v2.run_forshor_clean
+    reverify_kw = dict(binary=binary, login=login, catalog_path=catalog_path, pin_path=pin_path, seal_key_file=seal_key_file,
+                       ir_compiler_path=ir_compiler_path, runner=call_cli)
+    reverified = False
+    if reverify:
+        v = reverify_record(v, **reverify_kw)
+        reverified = True
     verify_seal(v, key_bytes=key_bytes)
 
     # Cold re-parse submission from exact sourceText!
@@ -3113,54 +3232,67 @@ def publish_from(
         if qt_summary["circuit_ir_sha256"] != qt_record.get("circuitIrSha256"):
             raise ValueError("cold Qualtran circuit_ir_sha256 mismatch")
 
-    # Cold re-run CLI across every bill in verification record and assert exact parity.
-    call_cli = runner or export_site_v2.run_forshor_clean
-    if re_sub["board"] == "compose":
-        is_shave = any(
-            isinstance(m, dict) and m.get("overflow") == "shave"
-            for m in (re_sub.get("modules") or {}).values()
-        )
-    else:
-        req = re_sub["request"]
-        is_shave = req.get("overflow") == "shave"
-
-    for bd_key, recorded_bill in (v.get("bills") or {}).items():
-        b_name, delta = bd_key.split("/", 1)
-        cli_req = _build_cli_request(re_sub, b_name, delta, is_shave=is_shave)
-        cold_env, cold_res = call_cli(binary, cli_req, catalog_path)
-        if _is_compose_route(re_sub, b_name):
-            _, _, cold_res, _ = _fit_derived_pool(re_sub, delta, cli_req, cold_env, cold_res, binary, catalog_path, call_cli)
-        cold_bill = _extract_bill_metrics(cold_res)
-        if cold_bill.get("Q") != recorded_bill.get("Q"):
-            raise ValueError(f"cold re-verify Q mismatch on {bd_key}: cold={cold_bill.get('Q')} != recorded={recorded_bill.get('Q')}")
-        if cold_bill.get("T") != recorded_bill.get("T"):
-            raise ValueError(f"cold re-verify T mismatch on {bd_key}: cold={cold_bill.get('T')} != recorded={recorded_bill.get('T')}")
-        for rat_k in ("T_num", "T_den", "Q_disjoint"):
-            if recorded_bill.get(rat_k) is not None and cold_bill.get(rat_k) != recorded_bill.get(rat_k):
-                raise ValueError(f"cold re-verify {rat_k} mismatch on {bd_key}")
+    # Cold re-run CLI across every bill in verification record and assert exact parity (a record just verified here
+    # was priced by this binary in this process: nothing to compare).
+    pin = epoch_rust.load_pin(pin_path)
+    cold_sha = export_site_v2.sha256_file(binary) if Path(binary).is_file() else None
+    cold_rel = epoch_rust.release_of_binary(pin, cold_sha)
+    if not reverified:
+        mismatch = cold_reprice_mismatch(re_sub, v.get("bills") or {}, binary=binary, catalog_path=catalog_path, call_cli=call_cli)
+        if mismatch is not None:
+            fr = v.get("forshorRust") or {}
+            if cold_rel is not None and (fr.get("commit"), fr.get("edition")) != (cold_rel["commit"], cold_rel["edition"]):
+                # A record of another release whose price this release moves (an epoch change): verify the exact source
+                # again under this checkout's rules and publish that verification, priced by this binary.
+                v = reverify_record(v, **reverify_kw)
+                reverified = True
+                verify_seal(v, key_bytes=key_bytes)
+                re_sub = v["canonicalSubmission"]
+            else:
+                raise ValueError(mismatch)
+    qt_record = v.get("qualtranCheck") or {}
+    if reverified and not reverify:   # re-verified by the fallback above: its own Qualtran IR
+        qt_summary = None
+        if qt_record.get("checked") and isinstance(qt_record.get("circuitIr"), dict):
+            qt_summary = qualtran_crosscheck.verify_circuit_ir(qt_record["circuitIr"], ir_compiler_path=ir_compiler_path)
 
     # Defense in depth: an unpriced or unchecked record is never archived or published.
     require_publishable_record(v)
+    sealed_deltas: Dict[str, List[str]] = {}
+    for bd_key in (v.get("bills") or {}):
+        b_name, delta = bd_key.split("/", 1)
+        sealed_deltas.setdefault(b_name, []).append(delta)
 
-    pin = epoch_rust.load_pin(pin_path)
     rust_release: Optional[Dict[str, str]] = None
     if mode_profile == "rust_v21":
         fr_rec = v.get("forshorRust") or {}
         rec_bin_sha = fr_rec.get("binarySha256")
-        model = epoch_rust.forshor_rust_model(
-            pin,
-            commit=str(fr_rec.get("commit") or pin["commit"]),
-            edition=str(fr_rec.get("edition") or pin["edition"]),
-            binary_sha256=str(rec_bin_sha) if isinstance(rec_bin_sha, str) and _HEX64_RE.fullmatch(rec_bin_sha) else None,
-        )
-        # A record priced by the pin's compatible verifier release belongs to the pin's own epoch: its model is the
-        # pin's (the epoch does not move) and the row names the release that priced it. Any other record keeps the
-        # model of its own release, which the publisher refuses unless that is the live model.
-        compat = epoch_rust.accepted_releases(pin)[1:]
-        if any(fr_rec.get("commit") == r["commit"] and fr_rec.get("edition") == r["edition"] and rec_bin_sha in r["binaries"]
-               for r in compat):
+        if cold_rel is not None:
+            # This binary is an accepted release of the pin's epoch and re-priced every recorded bill identically (or
+            # verified the source itself): the row belongs to the pin's epoch (its model) and names the release that
+            # priced it. The record's own release does not matter any more, so a record archived under an older
+            # release (one whose publication was refused before an epoch migration) publishes once it re-prices
+            # identically, at this epoch and at any later one.
             model = epoch_rust.forshor_rust_model(pin)
-            rust_release = {"commit": str(fr_rec["commit"]), "edition": str(fr_rec["edition"])}
+            if not cold_rel["own"]:
+                rust_release = {"commit": cold_rel["commit"], "edition": cold_rel["edition"]}
+        elif cold_sha is None or cold_sha == rec_bin_sha:
+            # A binary the pin does not name that is the record's own (a local or test binary): the record keeps the
+            # model of its own release, which the publisher refuses unless that is the live model.
+            model = epoch_rust.forshor_rust_model(
+                pin,
+                commit=str(fr_rec.get("commit") or pin["commit"]),
+                edition=str(fr_rec.get("edition") or pin["edition"]),
+                binary_sha256=str(rec_bin_sha) if isinstance(rec_bin_sha, str) and _HEX64_RE.fullmatch(rec_bin_sha) else None,
+            )
+            compat = epoch_rust.accepted_releases(pin)[1:]
+            if any(fr_rec.get("commit") == r["commit"] and fr_rec.get("edition") == r["edition"] and rec_bin_sha in r["binaries"]
+                   for r in compat):
+                model = epoch_rust.forshor_rust_model(pin)
+                rust_release = {"commit": str(fr_rec["commit"]), "edition": str(fr_rec["edition"])}
+        else:
+            raise RuntimeError(f"the publishing binary (sha256 {cold_sha}) is not a ForShor-Rust release the pinned epoch "
+                               "accepts, so it cannot price a published row")
     else:
         model = dict(export_site_v2.DEFAULT_MODEL)
 
@@ -3206,7 +3338,10 @@ def publish_from(
             legacy_provenance=legacy_prov,
             archive_commit=archive_holder.get("commit"),
             rust_release=rust_release,
+            sealed_deltas=sealed_deltas if mode_profile == "rust_v21" else None,
         )
+        if mode_profile == "rust_v21":
+            require_request_matches_bills(pub_req, v.get("bills") or {})
         sidecar_holder["sidecar"] = sidecar
         return pub_req
 
@@ -3233,14 +3368,22 @@ def publish_from(
         publish_v2.policy_name(pre_state, metadata["githubLogin"])
         publish_v2.check_model(pre_state, model)
         if rust_release is not None:
-            # Decision 4 (2026-12-24): a row the compatible release priced enters the epoch only while its parity report
-            # covers every row the epoch's own release priced; checked before anything is archived.
-            try:
-                epoch_rust.require_parity_covers(pin, pre_state, pin_path=pin_path)
-            except ValueError as err:
-                raise StrictSubmissionError(str(err)) from err
+            # Decision 4 (2026-12-24): a row the compatible release priced enters the epoch only while the compatible
+            # release is shown to price every row the epoch's own release priced identically: the pinned parity report,
+            # or for a row it predates, a re-price of that row's archived bills by this binary. Checked before anything
+            # is archived; a gap is the pipeline's (`epoch_rust.ParityNotCovered`, "could not complete"), not a verdict.
+            witness_root = Path(parity_archive) if parity_archive is not None else Path(archive_checkout)
+            epoch_rust.require_parity_covers(pin, pre_state, pin_path=pin_path, witness=lambda row: archived_bills_reprice(
+                witness_root, row, binary=binary, catalog_path=catalog_path, call_cli=call_cli))
         template = _price_once()
 
+    def _require_current_head() -> None:
+        # A push to the pull request after the workflow inspected it supersedes this result: checked right before the archive write and
+        # before every send, so a mid-publish push cannot publish the old head beside the new one.
+        if head_current is not None and not head_current():
+            raise Superseded("the pull request has a newer commit; this older result is not archived or published")
+
+    _require_current_head()
     # Append-only archive write (preserves all 207 historical entries untouched!). It comes after the publisher's
     # state was read and the request was priced, so a request the live epoch cannot take is never archived. It is
     # idempotent for the same head commit and policy, so an already-published evaluation re-runs it harmlessly.
@@ -3280,13 +3423,17 @@ def publish_from(
     def _priced_template() -> Dict[str, Any]:
         return template if template is not None else _price_once()
 
+    def _send(payload: Dict[str, Any]) -> Dict[str, Any]:
+        _require_current_head()
+        return send_request(payload)
+
     pub_result = publish_v2.publish_v2_with_recovery(
         metadata,
         model,
         fetch_state,
         _priced_template,
         refresh_archive_fn,
-        send_request,
+        _send,
     )
 
     if sidecar_out is not None and "sidecar" in sidecar_holder:
@@ -3305,11 +3452,20 @@ def publish_from(
             "digest": v["digest"],
         },
         "sidecarSha256": sidecar_holder.get("sidecar", {}).get("sidecar_sha256"),
+        "reverified": reverified,
         **pub_result,
     }
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return receipt
+
+
+def _head_check(pull: int, head_sha: str) -> Callable[[], bool]:
+    """`publish_from`'s `head_current` for the trusted workflow: the pull request's head on GitHub is still `head_sha` (unreadable counts
+    as current; the workflow checked it just before)."""
+    sys.path.insert(0, str(REPO_ROOT / "scripts" / "ci"))
+    import publish_policy
+    return lambda: publish_policy.head_is_current({"pullRequest": pull, "headSha": head_sha})
 
 
 _REASON_CODE_RE = re.compile(r"^([a-z][a-z0-9_]{2,63}|E:[A-Za-z0-9_.:-]{1,80}): ")
@@ -3347,6 +3503,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--publisher-url", default=None)
     ap.add_argument("--mode-profile", choices=("legacy", "rust_v21"), default="rust_v21")
     ap.add_argument("--workdir", type=Path, default=None)
+    ap.add_argument("--reverify", action="store_true",
+                    help="with --publish-from: verify the record's exact source again under this checkout's rules and publish that")
+    ap.add_argument("--head-check-pull", type=int, default=None,
+                    help="with --publish-from: re-read this pull request's head (GH_TOKEN) before archiving and before each send")
     args = ap.parse_args(argv)
 
     bin_path = args.binary or (Path(os.environ["FORSHOR_RUST_BIN"]) if os.environ.get("FORSHOR_RUST_BIN") else None)
@@ -3391,8 +3551,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             pin_path=args.pin,
             seal_key_file=args.seal_key_file,
             ir_compiler_path=args.ir_compiler,
+            reverify=args.reverify,
+            head_current=_head_check(args.head_check_pull, args.head_sha) if args.head_check_pull else None,
         )
         return 0
+    except Superseded as err:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps({"failed": True, "superseded": True, "stage": "superseded", "error": str(err)}, indent=2) + "\n",
+                            encoding="utf-8")
+        print(str(err), file=sys.stderr)
+        return 1
     except (StrictSubmissionError, legacy_lean_bridge.LegacyBridgeRejected, qualtran_crosscheck.QualtranCrosscheckError) as err:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         doc = {"refused": True, "fault": "verdict", "stage": "rust-intake", "reason": str(err)}
